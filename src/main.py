@@ -22,10 +22,14 @@ PREVIEW_PATH = os.path.join(IMG_DIR, "image.png")
 
 scheduler = AsyncIOScheduler(timezone="Asia/Tokyo")
 epd_lock = threading.Lock()
+# パネルに表示中の(黒, 赤)画像。定期リフレッシュで再送する。クリア後などはNone
+current_images = None
 
 
 @app.on_event("startup")
 async def start_scheduler():
+    # e-paperは24時間に1回は再描画する。モード用の"job"とは別IDにして、モードを切り替えても残す
+    scheduler.add_job(refresh_job, "cron", hour=3, minute=0, id="refresh", replace_existing=True)
     scheduler.start()
 
 
@@ -45,16 +49,30 @@ def save_preview(blackimage, redimage):
     merged.save(PREVIEW_PATH)
 
 
+def _display(blackimage, redimage):
+    """パネルに送る。呼び出し側でepd_lockを取ること。"""
+    epd = get_epd()
+    epd.init()
+    try:
+        epd.display(epd.getbuffer(blackimage), epd.getbuffer(redimage))
+    finally:
+        epd.sleep()
+
+
 def push_to_epd(blackimage, redimage):
+    global current_images
     save_preview(blackimage, redimage)
 
     with epd_lock:
-        epd = get_epd()
-        epd.init()
-        try:
-            epd.display(epd.getbuffer(blackimage), epd.getbuffer(redimage))
-        finally:
-            epd.sleep()
+        _display(blackimage, redimage)
+        current_images = (blackimage, redimage)
+
+
+def refresh_job():
+    # 読み出しもロック内で行い、新しい描画を古い画像で上書きしないようにする
+    with epd_lock:
+        if current_images is not None:
+            _display(*current_images)
 
 
 def calendar_job():
@@ -121,10 +139,15 @@ def draw_market():
 
 @app.post("/draw/clear")
 def draw_clear():
-    epd = get_epd()
-    epd.init()
-    epd.Clear()
-    epd.sleep()
+    global current_images
+    with epd_lock:
+        current_images = None
+        epd = get_epd()
+        epd.init()
+        try:
+            epd.Clear()
+        finally:
+            epd.sleep()
 
     blank = Image.new("1", (800, 480), 1)
     save_preview(blank, blank)
@@ -135,7 +158,10 @@ def draw_clear():
 
 @app.post("/draw/test")
 def draw_test():
-    run_demo()
+    global current_images
+    with epd_lock:
+        current_images = None
+        run_demo()
 
     cancel_job()
     
